@@ -1,265 +1,307 @@
-from flask import Flask, request, abort
-from sqlalchemy import text
-from flask_sqlalchemy import SQLAlchemy
+import csv
 import logging
-from sklearn.metrics.pairwise import cosine_similarity
-from sklearn.model_selection import train_test_split
+import os
+import secrets
+from functools import wraps
+from pathlib import Path
+
+from flask import Flask, redirect, render_template_string, request, session, url_for
+from flask_sqlalchemy import SQLAlchemy
+from flask_wtf.csrf import CSRFProtect
 from joblib import dump, load
+from sqlalchemy.exc import IntegrityError
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score
-import os
+from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.model_selection import train_test_split
+from werkzeug.security import check_password_hash, generate_password_hash
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_PATH = BASE_DIR / 'data.txt'
+CLASSIFIER_PATH = BASE_DIR / 'classifier.joblib'
+VECTORIZER_PATH = BASE_DIR / 'vectorizer.joblib'
+BLOCKED_LOG_PATH = BASE_DIR / 'blocked_ips.log'
+APP_ENV = os.getenv('APP_ENV', 'development').lower()
+SECRET_KEY = os.getenv('SECRET_KEY')
+
+if APP_ENV == 'production' and not SECRET_KEY:
+    raise RuntimeError('SECRET_KEY must be configured when APP_ENV=production')
 
 app = Flask(__name__)
-app.config['SQLALCHEMY_DATABASE_URI'] = 'postgresql://postgres:pearl09@localhost/sqlDB'
+app.config.update(
+    SECRET_KEY=SECRET_KEY or secrets.token_hex(32),
+    SQLALCHEMY_DATABASE_URI=os.getenv(
+        'DATABASE_URL', f"sqlite:///{BASE_DIR / 'app.db'}"
+    ),
+    SQLALCHEMY_TRACK_MODIFICATIONS=False,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=(
+        APP_ENV == 'production'
+        or os.getenv('SESSION_COOKIE_SECURE', '0') == '1'
+    ),
+    MAX_CONTENT_LENGTH=16 * 1024,
+)
 db = SQLAlchemy(app)
+CSRFProtect(app)
 
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
-
-# valid_handler = logging.FileHandler('valid_ips.log')
-# valid_handler.setLevel(logging.INFO)
-# valid_handler.setFormatter(logging.Formatter('%(asctime)s - VALID - %(message)s'))
-# logger.addHandler(valid_handler)
-
-block_handler = logging.FileHandler('blocked_ips.log')
+logger.setLevel(logging.WARNING)
+block_handler = logging.FileHandler(BLOCKED_LOG_PATH)
 block_handler.setLevel(logging.WARNING)
 block_handler.setFormatter(logging.Formatter('%(asctime)s - BLOCKED - %(message)s'))
 logger.addHandler(block_handler)
 
-if os.path.isfile('classifier.joblib'):
-    print("I'm in if cond")
-    clf = load('classifier.joblib')
-    vectorizer = load('vectorizer.joblib')
-    with open(r"C:\Users\Ruma Ghosh\OneDrive\Desktop\sql\data.txt", 'r', encoding='utf-8') as f:
-        data = f.read().splitlines()
 
-    texts, labels = [], []
-    for line in data:
-        temp = line.split(",")
-        text = temp[0]
-        label = temp[1]
-        if (label == '0'or label=='1'):
-            texts.append(text)
-            labels.append(label)
-    X_train, X_test, y_train, y_test = train_test_split(texts, labels, test_size=0.2, random_state=42)
-                
-    vectorizer2 = TfidfVectorizer(max_df=0.85, stop_words='english')
-    text_vectorized = vectorizer2.fit_transform(X_train)
+def load_dataset(path):
+    texts = []
+    labels = []
+
+    with path.open('r', encoding='utf-8', newline='') as data_file:
+        for row in csv.reader(data_file):
+            if len(row) < 2:
+                continue
+
+            label = row[-1].strip()
+            if label not in {'0', '1'}:
+                continue
+
+            text = ','.join(row[:-1]).strip()
+            if text:
+                texts.append(text)
+                labels.append(label)
+
+    return texts, labels
+
+
+def train_model(texts, labels):
+    X_train, X_test, y_train, y_test = train_test_split(
+        texts,
+        labels,
+        test_size=0.2,
+        random_state=42,
+        stratify=labels,
+    )
+
+    fitted_vectorizer = TfidfVectorizer(
+        analyzer='char_wb', ngram_range=(3, 5), max_features=10000
+    )
+    X_train_vectorized = fitted_vectorizer.fit_transform(X_train)
+    fitted_classifier = LogisticRegression(
+        max_iter=1000,
+        class_weight='balanced',
+        random_state=42,
+    )
+    fitted_classifier.fit(X_train_vectorized, y_train)
+
+    y_pred = fitted_classifier.predict(fitted_vectorizer.transform(X_test))
+    print(f"Accuracy: {accuracy_score(y_test, y_pred):.4f}")
+    dump(fitted_classifier, CLASSIFIER_PATH)
+    dump(fitted_vectorizer, VECTORIZER_PATH)
+    return fitted_classifier, fitted_vectorizer
+
+
+texts, labels = load_dataset(DATA_PATH)
+if not texts:
+    raise RuntimeError(f'Dataset is empty or invalid: {DATA_PATH}')
+
+if CLASSIFIER_PATH.is_file() and VECTORIZER_PATH.is_file():
+    clf = load(CLASSIFIER_PATH)
+    vectorizer = load(VECTORIZER_PATH)
+    needs_retrain = (
+        not isinstance(clf, LogisticRegression)
+        or not isinstance(vectorizer, TfidfVectorizer)
+        or getattr(vectorizer, 'analyzer', None) != 'char_wb'
+    )
+    if needs_retrain:
+        clf, vectorizer = train_model(texts, labels)
 else:
-    print("I'm in else cond")
-    with open(r"C:\Users\Ruma Ghosh\OneDrive\Desktop\sql\data.txt", 'r', encoding='utf-8') as f:
-        data = f.read().splitlines()
+    clf, vectorizer = train_model(texts, labels)
 
-    texts, labels = [], []
-    for line in data:
-        temp = line.split(",")
-        text = temp[0]
-        label = temp[1]
-        if (label == '1' or label == '0'):
-            texts.append(text)
-            labels.append(label)
-
-    X_train, X_test, y_train, y_test = train_test_split(texts, labels, test_size=0.2, random_state=42)
-
-    vectorizer = TfidfVectorizer(max_df=0.85, stop_words='english')
-    X_train_vectorized = vectorizer.fit_transform(X_train)
-#working on model
-    clf = RandomForestClassifier(random_state=42)
-    clf.fit(X_train_vectorized, y_train)
-
-    X_test_vectorized = vectorizer.transform(X_test)
-
-    y_pred = clf.predict(X_test_vectorized)
-
-    accuracy = accuracy_score(y_test, y_pred)
-    print(f"Accuracy: {accuracy}")
-#saving the train model
-    dump(clf, 'classifier.joblib')
-    dump(vectorizer, 'vectorizer.joblib')
+similarity_vectorizer = TfidfVectorizer(
+    analyzer='char_wb', ngram_range=(3, 5), max_features=10000
+)
+text_vectorized = similarity_vectorizer.fit_transform(texts)
 
 
 class User(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    name = db.Column(db.String(80), unique=True, nullable=False)
-    password = db.Column(db.String(120), unique=True, nullable=False)
+    __tablename__ = 'users'
 
-    def __repr__(self):
-        return '<User %r>' % self.name
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(80), unique=True, nullable=False, index=True)
+    password_hash = db.Column(db.String(255), nullable=False)
+
+    def set_password(self, password):
+        self.password_hash = generate_password_hash(password)
+
+    def check_password(self, password):
+        return check_password_hash(self.password_hash, password)
+
+
+def login_required(view):
+    @wraps(view)
+    def wrapped_view(*args, **kwargs):
+        user_id = session.get('user_id')
+        user = db.session.get(User, user_id) if user_id is not None else None
+        if user is None:
+            session.clear()
+            return redirect(url_for('index'))
+        return view(*args, **kwargs)
+
+    return wrapped_view
+
+
+def block_request():
+    remote_addr = request.remote_addr or 'unknown'
+    logger.warning("Blocked request from IP %s to URL %s", remote_addr, request.url)
+    with BLOCKED_LOG_PATH.open('a', encoding='utf-8') as blocked_log:
+        blocked_log.write(remote_addr + '\n')
+
+
+LOGIN_TEMPLATE = '''
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Sign in</title></head>
+<body><main>
+  <h1>Sign in</h1>
+  {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>Username <input name="username" required maxlength="80" autocomplete="username"></label>
+    <label>Password <input type="password" name="password" required maxlength="128" autocomplete="current-password"></label>
+    <button type="submit">Sign in</button>
+  </form>
+  <p><a href="{{ url_for('register') }}">Create an account</a></p>
+</main></body></html>
+'''
+
+REGISTER_TEMPLATE = '''
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Create account</title></head>
+<body><main>
+  <h1>Create account</h1>
+  {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>Username <input name="username" required minlength="3" maxlength="80" autocomplete="username"></label>
+    <label>Password <input type="password" name="password" required minlength="12" maxlength="128" autocomplete="new-password"></label>
+    <button type="submit">Register</button>
+  </form>
+  <p><a href="{{ url_for('index') }}">Sign in</a></p>
+</main></body></html>
+'''
+
+DASHBOARD_TEMPLATE = '''
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>SQL query checker</title></head>
+<body><main>
+  <h1>Welcome, {{ user.name }}</h1>
+  <p>Submit a query string to check whether the detector flags it as suspicious.</p>
+  {% if result %}<p role="status">{{ result }}</p>{% endif %}
+  <form method="post" action="{{ url_for('detect') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>Query <textarea name="query" required maxlength="500"></textarea></label>
+    <button type="submit">Check query</button>
+  </form>
+  <form method="post" action="{{ url_for('logout') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button type="submit">Sign out</button>
+  </form>
+</main></body></html>
+'''
 
 
 @app.route('/', methods=['GET', 'POST'])
 def index():
-    global vectorizer
     if request.method == 'POST':
-        user_input = request.form['user_input']
-        password = request.form['password']
+        username = request.form.get('username', '').strip()
+        password = request.form.get('password', '')
+        if not username or not password or len(password) > 128:
+            return render_template_string(
+                LOGIN_TEMPLATE, error='Enter a valid username and password.'
+            ), 400
 
-        query = str(user_input+password)
-        query_vector = vectorizer.transform([query])#vectorizing the user query
-        is_malicious = clf.predict(query_vector)#after vectorising check malicious
-        if is_malicious==['1']:
-            logger.error(f"Blocked request from IP {request.remote_addr} to URL {request.url}: {query}")
-            # block_handler.warning(query)
-            print("it is malicious")
-            with open('blocked_ips.log', 'a') as f:
-                f.write(request.remote_addr + '\n')
-            return "Request Blocked"
-#if not malicious
-        print("valid request")
-        cosine_similarities = cosine_similarity(query_vector, text_vectorized).flatten()
-        most_similar_query_index = cosine_similarities.argsort()[-1]
-        similarity_score = cosine_similarities[most_similar_query_index]
-#if userinput is not match with dataset
-        if similarity_score >= 0.6:
-            print("checking the similaerty")
-            logger.error(f"Blocked request from IP {request.remote_addr} to URL {request.url}: {query}")
-            # block_handler.warning(query)
-            with open('blocked_ips.log', 'a') as f:
-                f.write(request.remote_addr + '\n')
-            similarity_percentage = round(similarity_score * 100, 2)
-            return f"Request Blocked. Query similarity percentage: {similarity_percentage}%"
-        else:
-            # logger.info(f"Valid request from IP {request.remote_addr} to URL {request.url}")
-            # with open('valid_ips.log', 'a') as f:
-            #     f.write(request.remote_addr + '\n')
-            similarity_percentage = round(similarity_score * 100, 2)
-            return f"Request successfully processed. Query similarity percentage: {similarity_percentage}%"
+        user = User.query.filter_by(name=username).first()
+        if user is None or not user.check_password(password):
+            return render_template_string(
+                LOGIN_TEMPLATE, error='Invalid username or password.'
+            ), 401
 
-    return '''
+        session.clear()
+        session['user_id'] = user.id
+        return redirect(url_for('dashboard'))
 
-<html>
-<head>
-  <title>SQL Injection Detection and Prevention Using Artificial Intelligence</title>
-  <style>
-    body {
-      background: url(https://rare-gallery.com/uploads/posts/1012591-hacking-hackers-darkness-black-and-white-monochrome-photography.jpg) no-repeat center center fixed;
-    background-size: cover;
-    background-position: center;
-    }
-    
-    h1 {
-        text-align: center;
-        color: yellow;
-      font-size: 2em;
-      margin-top: 0;
-    }
-    
-    h2 {
-        text-align: center;
-        color: white;
-      font-size: 1.5em;
-      margin-top: 10px;
-    }
-    
-    p {
-      font-size: 20px;
-        color: white;
-      margin-bottom: 10px;
-    }
-    
-    .container {
-      max-width: 800px;
-      margin: 0 auto;
-    }
-    
-    .form-group {
-        font-size: 20px;
-        color: white;
-        margin-bottom: 10px;
-    }
-    
-    input {
-      color: black;
-      width: 100%;
-      padding: 8px;
-      border: 1px solid #ccc;
-      border-radius: 5px;
-    }
-    
-    button {
-      background-color: #333;
-      color: #fff;
-      padding: 12px 24px;
-      border: none;
-      border-radius: 5px;
-      font-size: 16px;
-      cursor: pointer;
-    }
-    
-    .alert {
-      margin-top: 20px;
-      padding: 10px;
-      background-color: #f44336;
-      color: #fff;
-      font-weight: bold;
-    }
-    
-    .success {
-      background-color: #008000;
-    }
-    
-    .danger {
-      background-color: #d9534f;
-    }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <h1>SQL Injection Detection and Prevention Using <br> Artificial Intelligence</h1>
-    <br><br>
-    <h2>-: Introduction :-</h2>
-    <p>The internet has become an essential part of our daily lives. We use it for everything from communication and entertainment to shopping and banking. However, this increased reliance on the internet has also made us more vulnerable to cyber threats. It detects and responds to threats after they have already occurred. This can be a problem because it can allow attackers to cause significant damage before the security software is able to stop them. Machine learning-based approaches are gaining popularity for their ability to detect and prevent cyber threats proactively. This is because machine learning algorithms can learn to identify patterns in data that are indicative of malicious activity. This allows them to detect threats before they occur, which can help to prevent damage.</p>
-    <br><br>
-    <h2>-: Working Process :-</h2>
-    <p>This is a Flask application  that serves a machine learning model that classifies user 
-queries as either malicious or not.
-
-The app first checks if the model and vectorizer have already been trained and saved in the file system, and loads them if they exist. Otherwise, it trains a new model on a labeled dataset and saves it to disk.
-
-When a request is received at the root URL, the app expects the user to submit a form 
-with two inputs. 
-The application first checks if the user input is malicious by predicting its label with the loaded or trained model. If the predicted label is true, the app blocks the request and logs the event to a file. 
-
-Otherwise, the app computes the similarity between the user input and the training data if the similarity is above 60%,  it blocks the request and logs the event to same file 
-
-if the similarity is below the 60% then log the event in another file.. Finally, the app returns a response indicating whether the request was blocked or processed successfully.
+    return render_template_string(LOGIN_TEMPLATE, error=None)
 
 
-The model achieved a high accuracy of 0.8297, indicating that it correctly 
-predicted 82.97% of the cases. The precision of 0.7051 suggests that when the model 
-predicted a sample as positive, it was correct 70.51% of the time. The sensitivity of 0.9880 indicates that the model successfully identified 98.80% of the actual positive cases. The F1 score of 0.8229 combines precision and recall into a single metric, providing a balanced evaluation of the model's performance. 
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    if request.method == 'POST':
+        username = request.form.get('username', '').strip()
+        password = request.form.get('password', '')
+        if not 3 <= len(username) <= 80 or not 12 <= len(password) <= 128:
+            return render_template_string(
+                REGISTER_TEMPLATE,
+                error='Username must be 3-80 characters; password must be 12-128 characters.',
+            ), 400
 
-The confusion matrix shows that the model had 181 true positives (correctly predicted 
-positive samples) and 165 true negatives (correctly predicted negative samples). 
-However, it also had 69 false positives (incorrectly predicted positive samples) and 2 
-false negatives (incorrectly predicted negative samples).
+        if User.query.filter_by(name=username).first() is not None:
+            return render_template_string(
+                REGISTER_TEMPLATE, error='That username is already registered.'
+            ), 409
+
+        user = User(name=username)
+        user.set_password(password)
+        db.session.add(user)
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            return render_template_string(
+                REGISTER_TEMPLATE, error='That username is already registered.'
+            ), 409
+        return redirect(url_for('index'))
+
+    return render_template_string(REGISTER_TEMPLATE, error=None)
 
 
+@app.route('/dashboard')
+@login_required
+def dashboard():
+    user = db.session.get(User, session['user_id'])
+    return render_template_string(DASHBOARD_TEMPLATE, user=user, result=None)
 
-</p><br><br>
-    <h2>   - : SQL Injection Detector : -   </h2>
-    <p>This application uses artificial intelligence to detect SQL injection attacks. The application trains a machine learning model on a dataset of malicious and benign SQL queries. The model is then used to classify new queries as malicious or benign.</p>
-    <form method="post">
-      <div class="form-group">
-        <br>
-        <label for="user_input">Enter User name: </label>
-        <br>
-        <input type="text" id="user_input" name="user_input" placeholder="User input">
-        <br><br>
-        <label for="password">Enter Password: </label>
-        <br>
-        <input type="text" id="password" name="password" placeholder="Password"><br>
-      </div>
-      <button type="submit">Login</button>
-    </form>
-    <div class="alert"></div>
-  </div>
-</body>
-</html>
-        '''
+
+@app.route('/detect', methods=['POST'])
+@login_required
+def detect():
+    query = request.form.get('query', '').strip()
+    if not query or len(query) > 500:
+        return 'Query must be between 1 and 500 characters.', 400
+
+    prediction = int(clf.predict(vectorizer.transform([query]))[0])
+    similarity_vector = similarity_vectorizer.transform([query])
+    similarity_score = float(
+        cosine_similarity(similarity_vector, text_vectorized).max()
+    )
+    if prediction == 1 or similarity_score >= 0.6:
+        block_request()
+        return 'Query flagged as suspicious.', 403
+    return render_template_string(
+        DASHBOARD_TEMPLATE,
+        user=db.session.get(User, session['user_id']),
+        result='Query not flagged by the detector.',
+    )
+
+
+@app.route('/logout', methods=['POST'])
+@login_required
+def logout():
+    session.clear()
+    return redirect(url_for('index'))
 
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    with app.app_context():
+        db.create_all()
+    app.run(debug=APP_ENV != 'production' and os.getenv('FLASK_DEBUG', '0') == '1')
